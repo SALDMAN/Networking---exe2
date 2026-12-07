@@ -3,7 +3,9 @@ import argparse
 import json
 import socket
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
+
+from framing import MessageTooLargeError, recv_line, send_json
 
 
 # ======================================================================
@@ -49,85 +51,45 @@ def print_response(resp: Optional[Dict[str, Any]]) -> None:
 
 
 # ======================================================================
-# Framing (TODO 1)
+# Framing (imported from framing.py: recv_line, send_json)
 # ======================================================================
-
-def recv_line(sock: socket.socket, buf: bytes) -> Tuple[Optional[bytes], bytes]:
-    """
-    Receive one complete message ending with newline.
-
-    Returns:
-        (message_without_newline, remaining_buffer)
-
-    If the peer closes the connection before a complete message:
-        (None, remaining_buffer)
-    """
-
-    while True:
-
-        if b"\n" in buf:
-            line, _, rest = buf.partition(b"\n")
-            return line, rest
-
-        chunk = sock.recv(4096)
-
-        if chunk == b"":
-            return None, buf
-
-        buf += chunk
 
 
 # ======================================================================
-# Connection (TODO 2, TODO 3)
+# Connection
 # ======================================================================
 
 class Connection:
 
-    def __init__(self, host: str, port: int, timeout: float = 10.0):
-
+    def __init__(self, host: str, port: int, timeout: float = 30.0):
         self.sock = socket.create_connection(
             (host, port),
             timeout=timeout
         )
-
         self.buf = b""
 
-    # ------------------------------------------------------------------
-    # TODO 2: Send one request and receive one response
-    # ------------------------------------------------------------------
-
     def request(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-
+        """Send one framed JSON request and receive one JSON object response."""
         try:
-            # Convert the dictionary to JSON
-            message = json.dumps(payload, ensure_ascii=False)
+            send_json(self.sock, payload)
 
-            # Add newline framing
-            message = message + "\n"
-
-            # Convert to bytes
-            message = message.encode("utf-8")
-
-            # Send the request
-            self.sock.sendall(message)
-
-            # Receive one response
-            response, self.buf = recv_line(self.sock, self.buf)
-
-            # Check if the connection was closed
-            if response is None:
+            raw_line, self.buf = recv_line(self.sock, self.buf)
+            if raw_line is None:
                 return None
 
-            # Convert bytes to string
-            response = response.decode("utf-8")
-
-            # Convert JSON string to dictionary
-            response = json.loads(response)
+            response = json.loads(raw_line.decode("utf-8"))
+            if not isinstance(response, dict):
+                print("Invalid response from server: expected a JSON object.")
+                return None
 
             return response
 
         except socket.timeout:
             print("Request timed out.")
+            return None
+
+        except MessageTooLargeError as e:
+            print(f"Invalid response from server: {e}")
             return None
 
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -137,10 +99,6 @@ class Connection:
         except OSError as e:
             print(f"Communication error: {e}")
             return None
-
-    # ------------------------------------------------------------------
-    # TODO 3: Close the connection cleanly
-    # ------------------------------------------------------------------
 
     def close(self) -> None:
 
@@ -195,6 +153,13 @@ MENU = """
 > """
 
 
+def _send_and_print(conn: Connection, payload: Dict[str, Any]) -> bool:
+    """Send a request on `conn`, print the response, and return False on disconnect/error."""
+    response = conn.request(payload)
+    print_response(response)
+    return response is not None
+
+
 def interactive_loop(conn: Connection) -> None:
 
     # Cache is enabled by default
@@ -210,7 +175,7 @@ def interactive_loop(conn: Connection) -> None:
             # Option q: Quit
             # ----------------------------------------------------------
 
-            if choice == "q":
+            if choice.lower() == "q":
                 print("Closing client...")
                 return
 
@@ -222,39 +187,23 @@ def interactive_loop(conn: Connection) -> None:
 
                 print("\nChoose an expression:")
 
-                # Display all preset expressions
                 for i, expr in enumerate(PRESET_EXPRESSIONS, start=1):
                     print(f"{i}) {expr}")
 
-                # Get expression number
                 selected = input("Enter expression number: ").strip()
 
-                # Check that input is a number
-                if not selected.isdigit():
+                try:
+                    index = int(selected) - 1
+                except ValueError:
                     print("Invalid selection.")
                     continue
 
-                index = int(selected) - 1
-
-                # Check that the selected index exists
                 if index < 0 or index >= len(PRESET_EXPRESSIONS):
                     print("Invalid selection.")
                     continue
 
-                # Get selected expression
-                expr = PRESET_EXPRESSIONS[index]
-
-                # Build calc request
-                payload = build_calc_request(expr, use_cache)
-
-                # Send request using the SAME connection
-                response = conn.request(payload)
-
-                # Print server response
-                print_response(response)
-
-                if response is None:
-                    print("Connection closed or no response received.")
+                payload = build_calc_request(PRESET_EXPRESSIONS[index], use_cache)
+                if not _send_and_print(conn, payload):
                     return
 
             # ----------------------------------------------------------
@@ -269,17 +218,8 @@ def interactive_loop(conn: Connection) -> None:
                     print("Expression cannot be empty.")
                     continue
 
-                # Build calc request
                 payload = build_calc_request(expr, use_cache)
-
-                # Send request
-                response = conn.request(payload)
-
-                # Print response
-                print_response(response)
-
-                if response is None:
-                    print("Connection closed or no response received.")
+                if not _send_and_print(conn, payload):
                     return
 
             # ----------------------------------------------------------
@@ -294,17 +234,8 @@ def interactive_loop(conn: Connection) -> None:
                     print("Prompt cannot be empty.")
                     continue
 
-                # Build GPT request
                 payload = build_gpt_request(prompt, use_cache)
-
-                # Send request
-                response = conn.request(payload)
-
-                # Print response
-                print_response(response)
-
-                if response is None:
-                    print("Connection closed or no response received.")
+                if not _send_and_print(conn, payload):
                     return
 
             # ----------------------------------------------------------
@@ -404,6 +335,10 @@ def main() -> None:
             f"Could not connect to {args.host}:{args.port} "
             "- is the server/proxy running?"
         )
+
+    except OSError as e:
+
+        sys.exit(f"Could not connect to {args.host}:{args.port}: {e}")
 
 
 if __name__ == "__main__":
